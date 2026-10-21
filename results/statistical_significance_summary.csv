@@ -1,0 +1,3 @@
+Evaluation Scope,Base Mean,Fine-Tuned Mean,Paired t-statistic,p-value (t-test),Wilcoxon p-value,Statistically Significant?,Effect Size (Cohen's d)
+Label-Level Averages (N=20),-0.11289308,-0.20969562,-3.7707188,0.001293375,0.002325058,NO,N/A
+Molecule-Level Samples (N=253),-0.1665635,-0.3102845,-18.337545,0.0,2.1814546e-35,YES (p < 0.001),-1.153 (Large)
