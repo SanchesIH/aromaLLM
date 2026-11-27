@@ -1,245 +1,167 @@
-import os
-os.environ["BNB_CUDA_VERSION"] = "130"
+"""
+Paste-in block for your ChemDFM Streamlit app.
 
-import torch
-import pandas as pd
-import streamlit as st
-import plotly.express as px
-from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
-from peft import PeftModel
-from captum.attr import LayerIntegratedGradients
+Put odor_counterfactuals.py next to your app file, then apply the four
+sections below in order. Section markers tell you exactly where each goes.
+"""
 
-st.set_page_config(page_title="ChemDFM Attribution Explainer", layout="wide")
-st.title("ChemDFM SMILES Odor Attribution")
-st.write("Enter a SMILES string below to generate the interactive chart.")
+# =============================================================================
+# SECTION 1 — add near your other imports
+# =============================================================================
+from odor_counterfactuals import (
+    propose_edits, parse_descriptors, draw_pair, draw_grid,
+    draw_molecule_attribution, map_token_scores_to_atoms, top_attributed_atoms,
+)
 
-@st.cache_resource
-def load_ai_environment():
-    base_dir = r"C:\Users\igorh\OneDrive\Documents\SOFIA\aromaLLM"
-    model_save_dir = os.path.join(base_dir, "chemdfm_finetuned")
 
-    tokenizer = AutoTokenizer.from_pretrained(model_save_dir, trust_remote_code=True)
-
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16
-    )
-
-    max_memory = {0: "6.5GiB", "cpu": "24GiB"}
-
-    base_model = AutoModelForCausalLM.from_pretrained(
-        "OpenDFM/ChemDFM-v1.5-8B",
-        quantization_config=bnb_config,
-        device_map="auto",
-        max_memory=max_memory,
-        trust_remote_code=True,
-        torch_dtype=torch.bfloat16
-    )
-
-    model = PeftModel.from_pretrained(base_model, model_save_dir)
-    model.eval()
-
-    def forward_func(input_ids, attention_mask):
-        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-        return outputs.logits[:, -1, :]
-
-    embedding_layer = model.base_model.model.model.embed_tokens
-    lig = LayerIntegratedGradients(forward_func, embedding_layer)
-    
-    return tokenizer, model, lig
-
-with st.spinner("Loading models into VRAM..."):
-    tokenizer, model, lig = load_ai_environment()
-
-def analyze_smiles_attribution(smiles_string, n_steps=20):
-    smiles_string = smiles_string.strip()
-    
-    # 1. Build the full prompt in the background
-    prefix = "\nHuman: Output ONLY a comma-separated list of odor descriptors for this SMILES, with no introductory text: "
+# =============================================================================
+# SECTION 2 — add once, right after the `with st.spinner("Loading models...")`
+#             block, so `tokenizer` and `model` already exist
+# =============================================================================
+@st.cache_data(show_spinner=False)
+def predict_odors(smiles_string: str) -> str:
+    """Thin predictor reusing your generation settings, so the counterfactual
+    loop and the attribution chart agree on what the model says."""
+    prefix = ("\nHuman: Output ONLY a comma-separated list of odor descriptors "
+              "for this SMILES, with no introductory text: ")
     suffix = " \nAssistant:"
-    formatted_prompt = f"{prefix}{smiles_string}{suffix}"
-    
-    inputs = tokenizer(formatted_prompt, return_tensors="pt", clean_up_tokenization_spaces=False).to("cuda")
-    input_ids = inputs["input_ids"]
-    attention_mask = inputs["attention_mask"]
-
+    inputs = tokenizer(f"{prefix}{smiles_string}{suffix}",
+                       return_tensors="pt",
+                       clean_up_tokenization_spaces=False).to("cuda")
     with torch.no_grad():
-        output_ids = model.generate(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
+        out = model.generate(
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs["attention_mask"],
             max_new_tokens=50,
             do_sample=False,
             repetition_penalty=1.2,
-            pad_token_id=tokenizer.eos_token_id
+            pad_token_id=tokenizer.eos_token_id,
         )
-        new_token_ids = output_ids[0][input_ids.shape[-1]:]
-        raw_prediction = tokenizer.decode(new_token_ids, skip_special_tokens=True).strip()
+    text = tokenizer.decode(out[0][inputs["input_ids"].shape[-1]:],
+                            skip_special_tokens=True).strip()
+    return text.split(":", 1)[-1].strip() if ":" in text else text
 
-        if ":" in raw_prediction:
-            raw_prediction = raw_prediction.split(":", 1)[-1].strip()
-            
-        items = [item.strip() for item in raw_prediction.split(",")]
-        unique_items = []
-        for item in items:
-            clean_item = item.replace(".", "").strip()
-            if clean_item and clean_item.lower() not in [u.lower() for u in unique_items]:
-                unique_items.append(clean_item)
-                
-        full_prediction = ", ".join(unique_items)
-        if not full_prediction:
-            full_prediction = raw_prediction
 
-        logits = model(input_ids=input_ids, attention_mask=attention_mask).logits[:, -1, :]
-        predicted_token_id = torch.argmax(logits, dim=-1).item()
+# =============================================================================
+# SECTION 3 — inside `if st.button("Analyze"):`, add one line in the try block
+#             so the analysed SMILES is pinned. Without this, editing the text
+#             box after analysing makes the chart and the edits disagree.
+# =============================================================================
+#     st.session_state.df_smiles = df_smiles
+#     st.session_state.df_full = df_full
+#     st.session_state.predicted_token = predicted_token
+#     st.session_state.delta = delta
+st.session_state.analyzed_smiles = user_smiles.strip()      # <-- ADD THIS LINE
 
-    # Calculate Attributions
-    attributions, delta = lig.attribute(
-        inputs=input_ids,
-        additional_forward_args=(attention_mask,),
-        target=predicted_token_id,
-        n_steps=n_steps,
-        return_convergence_delta=True
-    )
 
-    attributions_sum = attributions.sum(dim=-1).squeeze(0)
-    attributions_normalized = attributions_sum / torch.norm(attributions_sum)
+# =============================================================================
+# SECTION 4 — append at the bottom, INSIDE the existing
+#             `if st.session_state.df_smiles is not None:` block
+#             (keep the same one-level indentation as the chart code)
+# =============================================================================
 
-    tokens = tokenizer.convert_ids_to_tokens(input_ids[0])
-    scores = attributions_normalized.cpu().tolist()
-    clean_tokens = [t.replace('Ġ', ' ').strip() for t in tokens]
-    
-    # --- Create FULL Prompt Dataframe ---
-    full_token_labels = [f"{i}: {t}" for i, t in enumerate(clean_tokens)]
-    df_full = pd.DataFrame({
-        "ID": list(range(len(full_token_labels))),
-        "Token": full_token_labels,
-        "Attribution Score": scores
-    })
-    
-    # --- Slice out ONLY the SMILES tokens ---
-    prefix_ids = tokenizer(prefix, return_tensors="pt")["input_ids"][0]
-    start_idx = len(prefix_ids)
-    
-    suffix_ids = tokenizer(suffix, add_special_tokens=False, return_tensors="pt")["input_ids"][0]
-    end_idx = len(clean_tokens) - len(suffix_ids)
-    
-    if start_idx >= end_idx:
-        start_idx = 0
-        end_idx = len(clean_tokens)
-        
-    smiles_tokens = clean_tokens[start_idx:end_idx]
-    smiles_scores = scores[start_idx:end_idx]
-    
-    smiles_token_labels = [f"{i}: {t}" for i, t in enumerate(smiles_tokens)]
-    
-    df_smiles = pd.DataFrame({
-        "ID": list(range(len(smiles_token_labels))),
-        "Token": smiles_token_labels,
-        "Attribution Score": smiles_scores
-    })
-    
-    return df_smiles, df_full, delta.item(), full_prediction
+# ---- 4a. the molecule itself, shaded by attribution -------------------------
+st.markdown("---")
+st.markdown("### Structure")
 
-# --- UI Layout ---
-user_smiles = st.text_input("Enter SMILES", value="CC(=O)OC1=CC=CC=C1C(=O)O")
-user_true_odors = st.text_input("Enter True Odors (Optional - Will appear on chart but model cannot see this)", value="")
+parent_smiles = st.session_state.get("analyzed_smiles", user_smiles.strip())
+df_s = st.session_state.df_smiles
+tokens = [t.split(": ", 1)[-1] for t in df_s["Token"]]
+atom_scores = map_token_scores_to_atoms(
+    parent_smiles, tokens, df_s["Attribution Score"].tolist())
 
-# Persistent memory keys
-if "df_smiles" not in st.session_state:
-    st.session_state.df_smiles = None
-if "df_full" not in st.session_state:
-    st.session_state.df_full = None
-if "predicted_token" not in st.session_state:
-    st.session_state.predicted_token = None
-if "delta" not in st.session_state:
-    st.session_state.delta = None
-
-if st.button("Analyze"):
-    with st.spinner("Calculating gradients..."):
-        try:
-            df_smiles, df_full, delta, predicted_token = analyze_smiles_attribution(user_smiles)
-            
-            # Save all components into session state so they survive the toggle clicks
-            st.session_state.df_smiles = df_smiles
-            st.session_state.df_full = df_full
-            st.session_state.predicted_token = predicted_token
-            st.session_state.delta = delta
-            
-        except Exception as e:
-            st.error(f"An error occurred: {e}")
-
-# If we have analyzed data, draw the UI elements stably outside the button scope
-if st.session_state.df_smiles is not None:
-    st.markdown("---")
-    
-    # Delta score scale component (Guaranteed to stay locked on screen now)
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric(label="Convergence Delta", value=f"{st.session_state.delta:.4f}")
-    with col2:
-        if st.session_state.delta < 0.05:
-            st.success("Status: Excellent (High Trust)")
-        elif st.session_state.delta < 0.1:
-            st.warning("Status: Acceptable (Moderate Trust)")
-        else:
-            st.error("Status: Poor (Increase n_steps)")
-            
-    # Chart Selection Toggle (Default is SMILES Only)
-    view_mode = st.radio("Chart View Target:", ["SMILES Only", "Complete Prompt Input"], horizontal=True)
-    
-    active_df = st.session_state.df_smiles if view_mode == "SMILES Only" else st.session_state.df_full
-    
-    # Render Plotly bar chart
-    fig = px.bar(active_df, x="Token", y="Attribution Score", 
-                 title="ChemDFM Token Attribution Scores",
-                 color="Attribution Score", 
-                 color_continuous_scale="RdBu_r")
-    
-    fig.update_layout(
-        xaxis_tickangle=-45,
-        xaxis=dict(
-            tickmode='array', 
-            tickvals=active_df['Token'], 
-            ticktext=active_df['Token'],
-            categoryorder='array',               # Force the x-axis to keep the exact dataframe order
-            categoryarray=active_df['Token']
-        ),
-        margin=dict(b=180)                       # Add bottom margin space for the annotation text
-    )
-    
-    # Prepare annotation text
-    annotation_text = f"<b>Predicted Odors:</b> {st.session_state.predicted_token}"
-    if user_true_odors.strip():
-        annotation_text += f"<br><b>True Odors:</b> {user_true_odors.strip()}"
-    
-    # Add odors annotation at the bottom
-    fig.add_annotation(
-        text=annotation_text,
-        xref="paper", yref="paper",
-        x=0.5, y=-0.4,
-        xanchor="center", yanchor="top",
-        showarrow=False,
-        font=dict(size=14)
-    )
-    
-    st.plotly_chart(fig, use_container_width=True)
-    
-    st.markdown("### Odor Labels")
-    st.info(f"**Predicted:** {st.session_state.predicted_token}")
-    if user_true_odors.strip():
-        st.success(f"**True:** {user_true_odors.strip()}")
-    
-    # Save Image Button dynamically responds to whatever chart layout is active
+struct_col, legend_col = st.columns([3, 1])
+with struct_col:
     try:
-        img_bytes = fig.to_image(format="png")
-        file_suffix = view_mode.replace(" ", "_").lower()
-        st.download_button(
-            label=f"Save {view_mode} Image",
-            data=img_bytes,
-            file_name=f"attribution_plot_{file_suffix}.png",
-            mime="image/png"
-        )
-    except ValueError:
-        st.error("Save failed. Please ensure 'kaleido' is installed (run `pip install kaleido`).")
+        struct_png = draw_molecule_attribution(
+            parent_smiles, atom_scores, legend=parent_smiles)
+        st.image(struct_png, use_container_width=True)
+        st.download_button("Save structure image", data=struct_png,
+                           file_name="structure_attribution.png",
+                           mime="image/png")
+    except ValueError as e:
+        st.warning(f"Could not render structure: {e}")
+with legend_col:
+    st.caption("Atom shading uses the same RdBu_r scale as the chart: "
+               "red = pushes the prediction, blue = pulls against it.")
+    if atom_scores:
+        st.caption(f"Most-attributed atoms: {top_attributed_atoms(atom_scores, 5)}")
+
+# ---- 4b. counterfactual editor ---------------------------------------------
+st.markdown("---")
+st.markdown("## Counterfactual editor")
+st.caption("Propose structural edits and re-run the model on each analog.")
+
+parent_odors = parse_descriptors(st.session_state.predicted_token)
+
+col_a, col_b = st.columns(2)
+with col_a:
+    to_remove = st.multiselect("Odor(s) to remove", sorted(parent_odors))
+with col_b:
+    to_keep = st.multiselect("Odor(s) to keep", sorted(parent_odors),
+                             default=sorted(parent_odors - set(to_remove)))
+
+focus = st.checkbox(
+    "Only edit the atoms the attribution chart flagged", value=False,
+    help="Restricts transforms to the top-attributed atoms shown above.")
+budget = st.slider("Max analogs to evaluate", 4, 40, 12,
+                   help="Each analog costs one generation pass.")
+
+if st.button("Propose edits") and to_remove:
+    restrict = top_attributed_atoms(atom_scores, k=5) if focus else None
+    if restrict:
+        st.caption(f"Focusing on atom indices {restrict}")
+    with st.spinner("Enumerating analogs and re-querying the model..."):
+        try:
+            _, rows = propose_edits(
+                parent_smiles, predict_odors,
+                remove=set(to_remove), keep=set(to_keep) or None,
+                max_total=budget, restrict_to_atoms=restrict,
+            )
+            st.session_state.cf_rows = rows
+        except Exception as e:
+            st.error(f"Counterfactual search failed: {e}")
+
+# ---- 4c. results: table, best pair, and the full candidate grid -------------
+if st.session_state.get("cf_rows"):
+    rows = st.session_state.cf_rows
+    hits = [r for r in rows if r["target_removed"]]
+    if hits:
+        st.success(f"{len(hits)} of {len(rows)} analogs dropped the target odor.")
+    else:
+        st.warning(f"None of the {len(rows)} analogs dropped it. "
+                   "Try a larger budget, or untick the atom focus.")
+
+    st.dataframe(
+        pd.DataFrame(rows)[["transform", "smiles", "formula", "predicted",
+                            "target_removed", "lost", "gained", "score"]],
+        use_container_width=True,
+    )
+
+    # best candidate, parent vs analog, edit highlighted
+    st.markdown("### Best candidate")
+    best = rows[0]
+    p_png, c_png = draw_pair(parent_smiles, best["smiles"],
+                             parent_legend="parent",
+                             child_legend=best["transform"])
+    left, right = st.columns(2)
+    with left:
+        st.image(p_png, caption=f"Parent — {', '.join(sorted(parent_odors))}")
+    with right:
+        st.image(c_png, caption=f"{best['transform']} — {best['predicted']}")
+    st.info(f"**Edit:** {best['transform']}  \n"
+            f"**Lost:** {best['lost']}  **Gained:** {best['gained']}")
+    st.download_button("Save best-candidate image", data=c_png,
+                       file_name="best_candidate.png", mime="image/png")
+
+    # every candidate at a glance
+    st.markdown("### All proposed changes")
+    show = rows[:12]
+    grid_png = draw_grid(
+        [r["smiles"] for r in show],
+        [f"{r['transform']} | {r['predicted'][:40]}" for r in show],
+        mols_per_row=3,
+    )
+    st.image(grid_png, use_container_width=True)
+    st.download_button("Save candidate grid", data=grid_png,
+                       file_name="candidate_grid.png", mime="image/png")
